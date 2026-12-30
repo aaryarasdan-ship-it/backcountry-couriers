@@ -125,6 +125,7 @@ export class CompanyManager {
   public state: CompanyState;
   public availableContracts: DeliveryContract[] = [];
   public activeDelivery: DeliveryContract | null = null;
+  public onSaveListener: ((state: CompanyState, activeDelivery: DeliveryContract | null) => void) | null = null;
   private contractSeq = 1;
   private readonly baseStats = new Map<string, BaseStats>();
 
@@ -161,49 +162,64 @@ export class CompanyManager {
     };
   }
 
+  private sanitizeState(parsed: Partial<CompanyState>): CompanyState {
+    const validOwned = Array.isArray(parsed.ownedVehicleIds)
+      ? parsed.ownedVehicleIds.filter((id) =>
+          this.vehicles.some((v) => v.id === id)
+        )
+      : ['atv'];
+    if (validOwned.length === 0) validOwned.push('atv');
+
+    const activeId =
+      parsed.activeVehicleId && validOwned.includes(parsed.activeVehicleId)
+        ? parsed.activeVehicleId
+        : validOwned[0];
+
+    const customisations: Record<string, VehicleCustomisation> = {};
+    for (const v of this.vehicles) {
+      const def = getDefaultCustomisation(v.id);
+      const saved = parsed.customisations?.[v.id];
+      customisations[v.id] = saved
+        ? {
+            paintColor: typeof saved.paintColor === 'number' ? saved.paintColor : def.paintColor,
+            rimColor: typeof saved.rimColor === 'number' ? saved.rimColor : def.rimColor,
+            upgrades: {
+              engine: saved.upgrades?.engine ?? 0,
+              tires: saved.upgrades?.tires ?? 0,
+              suspension: saved.upgrades?.suspension ?? 0,
+              cargo: saved.upgrades?.cargo ?? 0,
+            },
+          }
+        : def;
+    }
+
+    return {
+      cash: typeof parsed.cash === 'number' ? parsed.cash : 250,
+      ownedVehicleIds: validOwned,
+      activeVehicleId: activeId,
+      completedDeliveries: parsed.completedDeliveries ?? 0,
+      totalEarned: parsed.totalEarned ?? 0,
+      customisations,
+    };
+  }
+
+  public importState(
+    parsed: Partial<CompanyState>,
+    activeDelivery: DeliveryContract | null = null
+  ): void {
+    this.state = this.sanitizeState(parsed);
+    this.activeDelivery = activeDelivery;
+    this.applyAllUpgradesToConfigs();
+    this.saveLocalOnly();
+    this.refreshContracts();
+  }
+
   private loadState(): CompanyState {
     try {
       const raw = localStorage.getItem(SAVE_KEY) ?? localStorage.getItem('backcountry_couriers_save_v1');
       if (!raw) return this.createFreshState();
       const parsed = JSON.parse(raw) as Partial<CompanyState>;
-      const validOwned = Array.isArray(parsed.ownedVehicleIds)
-        ? parsed.ownedVehicleIds.filter((id) =>
-            this.vehicles.some((v) => v.id === id)
-          )
-        : ['atv'];
-      if (validOwned.length === 0) validOwned.push('atv');
-
-      const activeId =
-        parsed.activeVehicleId && validOwned.includes(parsed.activeVehicleId)
-          ? parsed.activeVehicleId
-          : validOwned[0];
-
-      const customisations: Record<string, VehicleCustomisation> = {};
-      for (const v of this.vehicles) {
-        const def = getDefaultCustomisation(v.id);
-        const saved = parsed.customisations?.[v.id];
-        customisations[v.id] = saved
-          ? {
-              paintColor: typeof saved.paintColor === 'number' ? saved.paintColor : def.paintColor,
-              rimColor: typeof saved.rimColor === 'number' ? saved.rimColor : def.rimColor,
-              upgrades: {
-                engine: saved.upgrades?.engine ?? 0,
-                tires: saved.upgrades?.tires ?? 0,
-                suspension: saved.upgrades?.suspension ?? 0,
-                cargo: saved.upgrades?.cargo ?? 0,
-              },
-            }
-          : def;
-      }
-
-      return {
-        cash: typeof parsed.cash === 'number' ? parsed.cash : 250,
-        ownedVehicleIds: validOwned,
-        activeVehicleId: activeId,
-        completedDeliveries: parsed.completedDeliveries ?? 0,
-        totalEarned: parsed.totalEarned ?? 0,
-        customisations,
-      };
+      return this.sanitizeState(parsed);
     } catch {
       return this.createFreshState();
     }
@@ -287,12 +303,17 @@ export class CompanyManager {
     return { ok: true, message: `Installed ${nextTier.label}!` };
   }
 
-  public save(): void {
+  private saveLocalOnly(): void {
     try {
       localStorage.setItem(SAVE_KEY, JSON.stringify(this.state));
     } catch {
       // Ignore storage quota errors
     }
+  }
+
+  public save(): void {
+    this.saveLocalOnly();
+    this.onSaveListener?.(this.state, this.activeDelivery);
   }
 
   public resetSave(): void {
@@ -402,6 +423,7 @@ export class CompanyManager {
     this.availableContracts = this.availableContracts.filter(
       (c) => c.id !== contractId
     );
+    this.save();
     return {
       ok: true,
       message: `Loaded ${contract.cargoName} (${contract.cargoWeightKg} kg) for ${contract.clientName}!`,
@@ -410,6 +432,7 @@ export class CompanyManager {
 
   public cancelActiveDelivery(): void {
     this.activeDelivery = null;
+    this.save();
     this.refreshContracts();
   }
 

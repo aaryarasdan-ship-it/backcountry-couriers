@@ -20,7 +20,16 @@ import { EngineAudio } from './visual/audio';
 import { buildSkyAndPbrEnvironment } from './visual/environment';
 import { createPostProcess } from './visual/postProcess';
 import { CompanyManager } from './game/economy';
+import {
+  isFirebaseConfigured,
+  loadCloudSave,
+  signInWithGoogle,
+  signOutUser,
+  subscribeAuth,
+  writeCloudSave,
+} from './game/firebase';
 import { GameHud } from './ui/hud';
+import { StartScreen } from './ui/startScreen';
 import { Minimap } from './ui/minimap';
 
 const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
@@ -308,7 +317,125 @@ const hud = new GameHud(hudRoot, activeConfig, {
 hud.bindHqButtons(openDepot, openGarage);
 const minimap = new Minimap(hud.minimapCanvas, hud.fullMapCanvas, terrain);
 
-hud.showToast('1.8km NZ Backcountry live! Park in Depot (right) or Garage (left) · Tab for Map.');
+// === Firebase Google Login + Cloud Save & Start Screen ===
+let signedInUid: string | null = null;
+let signedInDisplayName: string | null = null;
+let signedInEmail: string | null = null;
+let cloudSaveTimer: number | null = null;
+let lastPeriodicCloudSync = 0;
+
+function flushCloudSave(): void {
+  if (!signedInUid || !isFirebaseConfigured) return;
+  if (cloudSaveTimer !== null) {
+    window.clearTimeout(cloudSaveTimer);
+    cloudSaveTimer = null;
+  }
+  void writeCloudSave(signedInUid, {
+    company: company.state,
+    activeDelivery: company.activeDelivery,
+    fuelPct: vehiclePhysics.fuelPct,
+    tripKm: vehiclePhysics.tripKm,
+    updatedAt: Date.now(),
+    displayName: signedInDisplayName,
+    email: signedInEmail,
+  }).catch(() => {
+    // Silent retry on next save trigger if offline
+  });
+}
+
+function scheduleCloudSave(): void {
+  if (!signedInUid || !isFirebaseConfigured) return;
+  if (cloudSaveTimer !== null) window.clearTimeout(cloudSaveTimer);
+  cloudSaveTimer = window.setTimeout(() => {
+    cloudSaveTimer = null;
+    flushCloudSave();
+  }, 600);
+}
+
+company.onSaveListener = () => scheduleCloudSave();
+
+async function hydrateCloudSave(uid: string): Promise<void> {
+  const cloud = await loadCloudSave(uid);
+  if (cloud) {
+    company.importState(cloud.company, cloud.activeDelivery);
+    swapVehicleTo(company.state.activeVehicleId, false);
+    vehiclePhysics.resetAt(HQ_SPAWN_POS, HQ_SPAWN_YAW);
+    vehiclePhysics.fuelPct = cloud.fuelPct;
+    vehiclePhysics.tripKm = cloud.tripKm;
+    syncDeliveryVisuals();
+  } else {
+    // First time signing in: seed cloud save with current progress!
+    flushCloudSave();
+  }
+}
+
+const startScreen = new StartScreen(hudRoot, {
+  onGoogleSignIn: async () => {
+    const user = await signInWithGoogle();
+    signedInUid = user.uid;
+    signedInDisplayName = user.displayName;
+    signedInEmail = user.email;
+    await hydrateCloudSave(user.uid);
+    startScreen.setUser(user, {
+      cash: company.state.cash,
+      deliveries: company.state.completedDeliveries,
+      ownedCount: company.state.ownedVehicleIds.length,
+    });
+    startScreen.hide();
+    cameraController.recenterBehind(vehiclePhysics.quaternion);
+    hud.showToast(`Signed in as ${user.displayName ?? user.email ?? 'Google Driver'} — Cloud save active!`);
+  },
+  onContinueSignedIn: () => {
+    startScreen.hide();
+    cameraController.recenterBehind(vehiclePhysics.quaternion);
+    hud.showToast('Welcome back! Drive into Depot (right) or Garage (left) · Tab for Map.');
+  },
+  onPlayAsGuest: () => {
+    startScreen.hide();
+    cameraController.recenterBehind(vehiclePhysics.quaternion);
+    hud.showToast('Playing as Guest (local browser save) · Park in Depot (right) or Garage (left).');
+  },
+  onSignOut: async () => {
+    flushCloudSave();
+    await signOutUser();
+    signedInUid = null;
+    signedInDisplayName = null;
+    signedInEmail = null;
+    startScreen.setUser(null);
+    startScreen.setStatus('Signed out. Sign in with Google or play as Guest.');
+  },
+});
+
+// Auto-detect returning Google sessions on page load
+subscribeAuth((user) => {
+  if (!user) {
+    signedInUid = null;
+    signedInDisplayName = null;
+    signedInEmail = null;
+    startScreen.setUser(null);
+    return;
+  }
+  signedInUid = user.uid;
+  signedInDisplayName = user.displayName;
+  signedInEmail = user.email;
+  void hydrateCloudSave(user.uid)
+    .then(() => {
+      startScreen.setUser(user, {
+        cash: company.state.cash,
+        deliveries: company.state.completedDeliveries,
+        ownedCount: company.state.ownedVehicleIds.length,
+      });
+    })
+    .catch(() => {
+      startScreen.setUser(user);
+      startScreen.setStatus('Could not load cloud save — check Firestore rules & network.', true);
+    });
+});
+
+// Flush fuel/tripKm cleanly if player closes or hides the tab
+window.addEventListener('beforeunload', () => {
+  flushCloudSave();
+});
 
 // 6. Fixed 120Hz Physics Loop + Solid Trunk Collisions + Post-Processed Render Loop
 const FIXED_DT = 1 / 120;
@@ -375,7 +502,8 @@ function animate(now: number): void {
   lastTime = now;
   elapsed += frameDt;
 
-  if (!hud.isModalOpen) {
+  const controlsLocked = hud.isModalOpen || startScreen.isOpen;
+  if (!controlsLocked) {
     input.update(frameDt);
   } else {
     input.state.throttle = 0;
@@ -383,7 +511,7 @@ function animate(now: number): void {
     input.state.steerTarget = 0;
   }
 
-  const stepControls = hud.isModalOpen ? MODAL_PARKED_CONTROLS : input.state;
+  const stepControls = controlsLocked ? MODAL_PARKED_CONTROLS : input.state;
   const nearbyTrunks = scenery.queryNearbyTrunks(
     vehiclePhysics.position.x,
     vehiclePhysics.position.z,
@@ -407,13 +535,29 @@ function animate(now: number): void {
 
   terrain.flushDeformations(frameDt);
   vehicleMesh.syncFromPhysics(vehiclePhysics);
-  cameraController.update(
-    frameDt,
-    vehiclePhysics.position,
-    vehiclePhysics.velocity,
-    vehiclePhysics.quaternion,
-    terrain
-  );
+  if (startScreen.isOpen) {
+    // Gentle cinematic orbit around the HQ & vehicle while on the Start Screen
+    const angle = elapsed * 0.16 + Math.PI * 0.82;
+    const dist = 17.5;
+    cameraController.camera.position.set(
+      vehiclePhysics.position.x + Math.sin(angle) * dist,
+      vehiclePhysics.position.y + 6.4,
+      vehiclePhysics.position.z + Math.cos(angle) * dist
+    );
+    cameraController.camera.lookAt(
+      vehiclePhysics.position.x,
+      vehiclePhysics.position.y + 1.1,
+      vehiclePhysics.position.z - 2.0
+    );
+  } else {
+    cameraController.update(
+      frameDt,
+      vehiclePhysics.position,
+      vehiclePhysics.velocity,
+      vehiclePhysics.quaternion,
+      terrain
+    );
+  }
   scenery.update(
     elapsed,
     frameDt,
@@ -424,7 +568,13 @@ function animate(now: number): void {
   particles.update(frameDt, vehiclePhysics);
   audio.update(vehiclePhysics.telemetry, activeConfig);
   hud.update(vehiclePhysics.telemetry, cameraController.presetName, audio.muted);
-  checkWorldTriggers(frameDt);
+  if (!startScreen.isOpen) {
+    checkWorldTriggers(frameDt);
+  }
+  if (signedInUid && !startScreen.isOpen && elapsed - lastPeriodicCloudSync > 25) {
+    lastPeriodicCloudSync = elapsed;
+    flushCloudSave();
+  }
 
   const activeClient = getActiveClient();
   minimap.render(vehiclePhysics.position, vehiclePhysics.quaternion, activeClient, elapsed);
